@@ -361,7 +361,7 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
                 // Ignore late progress packets after completion to prevent
                 // accidental UI regression back to "downloading".
-                if (d.status === 'completed') {
+                if (d.status === 'completed' || d.status === 'paused' || d.status === 'error' || d.status === 'queued') {
                     return d;
                 }
 
@@ -418,6 +418,7 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         const handleError = ({ id, error }: { id: string; error: string }) => {
             console.error("Download error:", error);
+            progressQueue.current.delete(id);
             setDownloads(prev => prev.map(d => (
                 d.id === id ? { ...d, status: 'error' as const, error, speedBps: undefined } : d
             )));
@@ -654,6 +655,8 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             ));
         } finally {
             launchingIds.current.delete(download.id);
+            // Resumed while this start was still winding down: let the scheduler see it.
+            setDownloads(prev => (prev.some(d => d.id === download.id && d.status === 'queued') ? [...prev] : prev));
         }
     }, [settings, addToHistory]);
 
@@ -726,55 +729,16 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
     }, [downloads]);
 
+    // Back into the queue: the scheduler starts it with the options the main
+    // process kept, within the parallel limit, and reports start errors.
     const resumeDownload = useCallback(async (id: string) => {
-        try {
-            // Get the paused download info
-            const download = downloads.find(d => d.id === id);
-            if (!download) return;
-
-            // Paused before it ever started: back into the queue.
-            if (launchOptions.current.has(id)) {
-                setDownloads(prev => prev.map(d =>
-                    d.id === id ? { ...d, status: 'queued' as const } : d
-                ));
-                return;
-            }
-
-            // Resume will restart the download with the same URL
-            // yt-dlp automatically resumes from partial files
-            let resumed = false;
-            if (window.electronAPI?.resumeDownload) {
-                const result = await window.electronAPI.resumeDownload(id);
-                if (result.success && result.options) {
-                    // Restart the download
-                    await window.electronAPI.startDownload({
-                        ...result.options,
-                        id // Keep same ID
-                    });
-                    resumed = true;
-                }
-            }
-
-            // Fallback: if main process lost paused state (e.g. app restart),
-            // restart using the same id so yt-dlp can continue partial files.
-            if (!resumed && window.electronAPI?.startDownload) {
-                await window.electronAPI.startDownload(buildRestartOptions(download, settings));
-                resumed = true;
-            }
-
-            if (!resumed) {
-                throw new Error('Unable to resume download');
-            }
-
-            // Update status to downloading
-            setDownloads(prev => prev.map(d =>
-                d.id === id ? { ...d, status: 'downloading' as const, error: undefined } : d
-            ));
-        } catch (e) {
-            console.error('Failed to resume download', e);
-            throw e;
-        }
-    }, [downloads, settings]);
+        progressQueue.current.delete(id);
+        setDownloads(prev => prev.map(d =>
+            d.id === id && (d.status === 'paused' || d.status === 'error')
+                ? { ...d, status: 'queued' as const, error: undefined, eta: undefined }
+                : d
+        ));
+    }, []);
 
     const cancelAllDownloads = useCallback(async () => {
         const cancellableIds = downloads
@@ -822,67 +786,35 @@ export const DownloadProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const boostedConnections = Math.max(download.turboConnections || settings.turboConnections || 8, 12);
 
         try {
-            if (window.electronAPI?.pauseDownload) {
-                await window.electronAPI.pauseDownload(id);
-            }
-
-            if (window.electronAPI?.startDownload) {
-                // Reuse the options the main process kept, including any resolved source.
-                const paused = await window.electronAPI.resumeDownload?.(id);
-                await window.electronAPI.startDownload({
-                    ...(paused?.options ?? buildRestartOptions(download, settings)),
-                    id,
-                    enableTurboDownload: true,
-                    adaptiveTurboDownload: false,
-                    turboConnections: boostedConnections,
-                });
-            }
-
-            setDownloads(prev => prev.map(d =>
+            await window.electronAPI?.pauseDownload?.(id);
+            // Reuse the options the main process kept.
+            const paused = await window.electronAPI?.resumeDownload?.(id).catch(() => null);
+            launchOptions.current.set(id, {
+                ...(paused?.options ?? buildRestartOptions(download, settings)),
+                id,
+                enableTurboDownload: true,
+                adaptiveTurboDownload: false,
+                turboConnections: boostedConnections,
+            });
+            progressQueue.current.delete(id);
+            setDownloads(prev => prev.map(d => (
                 d.id === id
                     ? {
                         ...d,
-                        status: 'downloading' as const,
+                        status: 'queued' as const,
                         enableTurboDownload: true,
                         adaptiveTurboDownload: false,
                         turboConnections: boostedConnections,
-                        eta: 'boosting...',
                     }
                     : d
-            ));
+            )));
         } catch (e) {
             console.error('Failed to boost download', e);
             throw e;
         }
     }, [downloads, settings]);
 
-    const retryDownload = useCallback(async (id: string) => {
-        const download = downloads.find(d => d.id === id);
-        if (!download) return;
-
-        // Try resume path first to reuse partial files.
-        try {
-            await resumeDownload(id);
-            return;
-        } catch {
-            // Fallback for environments without resume support.
-        }
-
-        removeDownload(id);
-        await addDownload(download.url, download.format, download.quality, {
-            title: download.title === PLACEHOLDER_TITLE ? undefined : download.title,
-            thumbnail: download.thumbnail,
-            audioFormat: download.audioFormat,
-            expectedBytes: download.expectedBytes,
-            outputDir: download.outputDir,
-            turboOverride: {
-                enabled: download.enableTurboDownload ?? settings.enableTurboDownload,
-                adaptive: download.adaptiveTurboDownload ?? settings.adaptiveTurboDownload,
-                connections: download.turboConnections ?? settings.turboConnections,
-            },
-            photoTimestampMode: download.photoTimestampMode,
-        });
-    }, [downloads, resumeDownload, removeDownload, addDownload, settings]);
+    const retryDownload = resumeDownload;
 
     const clearCompleted = useCallback(() => {
         setDownloads(prev => prev.filter(d => d.status !== 'completed' && d.status !== 'error'));
