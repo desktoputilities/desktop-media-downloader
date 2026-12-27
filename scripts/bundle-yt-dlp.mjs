@@ -10,7 +10,9 @@ const binDir = path.join(rootDir, 'bin');
 const targetName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
 const targetPath = path.join(binDir, targetName);
 const requestedVersion = process.env.YTDLP_VERSION?.trim() || '2026.12.12';
-const releaseApiUrl = `https://api.github.com/repos/yt-dlp/yt-dlp/releases/tags/${requestedVersion}`;
+// Direct asset links: the GitHub API limits anonymous requests per address, which
+// fails builds on shared CI machines.
+const releaseBaseUrl = `https://github.com/yt-dlp/yt-dlp/releases/download/${requestedVersion}`;
 
 const assetNameForPlatform = () => {
   if (process.platform === 'win32') {
@@ -31,13 +33,11 @@ const assetNameForPlatform = () => {
   throw new Error(`Unsupported yt-dlp target: ${process.platform}/${process.arch}`);
 };
 
-const fetchOrThrow = async (url, accept = 'application/octet-stream') => {
+const fetchOrThrow = async (url) => {
   const response = await fetch(url, {
     redirect: 'follow',
     headers: {
-      Accept: accept,
       'User-Agent': 'desktop-media-downloader-build',
-      'X-GitHub-Api-Version': '2022-11-28',
     },
   });
 
@@ -65,19 +65,11 @@ const getBinaryVersion = (binaryPath) => {
 const getBundledVersion = () => getBinaryVersion(targetPath);
 
 const downloadVerifiedBinary = async () => {
-  const releaseResponse = await fetchOrThrow(releaseApiUrl, 'application/vnd.github+json');
-  const release = await releaseResponse.json();
   const assetName = assetNameForPlatform();
-  const binaryAsset = release.assets?.find((asset) => asset.name === assetName);
-  const checksumAsset = release.assets?.find((asset) => asset.name === 'SHA2-256SUMS');
-
-  if (!binaryAsset || !checksumAsset) {
-    throw new Error(`Release ${requestedVersion} does not contain ${assetName} and SHA2-256SUMS`);
-  }
 
   const [binaryResponse, checksumResponse] = await Promise.all([
-    fetchOrThrow(binaryAsset.browser_download_url),
-    fetchOrThrow(checksumAsset.browser_download_url, 'text/plain'),
+    fetchOrThrow(`${releaseBaseUrl}/${assetName}`),
+    fetchOrThrow(`${releaseBaseUrl}/SHA2-256SUMS`),
   ]);
 
   const [binaryBuffer, checksumText] = await Promise.all([
