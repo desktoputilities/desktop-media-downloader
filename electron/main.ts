@@ -44,6 +44,7 @@ import {
 } from './media-resolver'
 import { baseDomainOf, parseCookieExport, summarizeCookieSites } from './site-cookies'
 import { autoUpdater } from 'electron-updater'
+import { releaseCoversPlatform } from './app-updates'
 import {
   compareVersions,
   ENGINES,
@@ -819,6 +820,7 @@ const fetchLatestRelease = async (): Promise<{
   tag_name?: string;
   html_url?: string;
   published_at?: string;
+  assets?: Array<{ name?: string }>;
 }> => {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10000);
@@ -3651,7 +3653,8 @@ ipcMain.handle('check-for-updates', async () => {
       };
     }
 
-    const updateAvailable = compareSemver(currentVersion, latestVersion) < 0;
+    const updateAvailable = compareSemver(currentVersion, latestVersion) < 0
+      && releaseCoversPlatform(latestRelease.assets, process.platform);
 
     return {
       success: true,
