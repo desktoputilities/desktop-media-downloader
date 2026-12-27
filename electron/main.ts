@@ -1,11 +1,12 @@
 import { app, BrowserWindow, ipcMain, shell, dialog, Notification, nativeImage, nativeTheme, net, type OpenDialogOptions } from 'electron'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import * as fsPromises from 'node:fs/promises'
 import {
+  buildOutputName,
   buildVideoFormatSelector,
   classifyDownloadFailure,
   createProgressAggregator,
@@ -16,8 +17,10 @@ import {
   getVideoFormatSortArgs,
   isStagedTempFile,
   normalizeHttpUrl,
+  planRetry,
   readProgressRecord,
-  spawnYtDlp,
+  sanitizeFileComponent,
+  spawnYtDlp as spawnYtDlpProcess,
 } from './yt-dlp'
 import {
   createQuickVideoInfoSeed,
@@ -79,6 +82,11 @@ const getApplicationIcon = () => {
 };
 
 app.setName(APP_NAME);
+if (process.platform === 'darwin') {
+  // Apps opened from Finder do not get the shell's PATH, so Homebrew's ffmpeg
+  // and gallery-dl would look missing.
+  process.env.PATH = [process.env.PATH, '/opt/homebrew/bin', '/usr/local/bin'].filter(Boolean).join(path.delimiter);
+}
 if (process.platform === 'win32') {
   // Gives Windows notifications and the taskbar a stable identity instead of
   // falling back to Electron's development-time defaults.
@@ -175,7 +183,31 @@ const missingEngineCheckedAt = new Map<EngineId, number>();
 
 const getEnginesDir = () => path.join(app.getPath('userData'), 'engines');
 
+// Versions read in the background at startup, so the first link does not wait
+// (and freeze the window) while the engines unpack themselves.
+const warmedEngineVersions = new Map<string, string>();
+
+const warmUpEngines = () => {
+  for (const engine of Object.keys(ENGINES) as EngineId[]) {
+    const exeName = process.platform === 'win32' ? `${engine}.exe` : engine;
+    const candidates = [
+      path.join(process.resourcesPath, 'bin', exeName),
+      path.join(process.env.APP_ROOT || '', 'bin', exeName),
+    ].filter((candidate) => fs.existsSync(candidate)).slice(0, 1);
+    const newestUpdate = listUpdatedEngines(engine)[0]?.path;
+    if (newestUpdate) candidates.push(newestUpdate);
+    for (const candidate of candidates) {
+      execFile(candidate, ['--version'], { windowsHide: true, timeout: 30000 }, (error, stdout) => {
+        const version = String(stdout || '').trim().split(/\r?\n/)[0];
+        if (!error && version) warmedEngineVersions.set(candidate, version);
+      });
+    }
+  }
+};
+
 const probeEngineVersion = (executable: string): string | null => {
+  const warmed = warmedEngineVersions.get(executable);
+  if (warmed && fs.existsSync(executable)) return warmed;
   try {
     const probe = spawnSync(executable, ['--version'], { encoding: 'utf-8', windowsHide: true, timeout: 30000 });
     return probe.status === 0 ? String(probe.stdout || '').trim().split(/\r?\n/)[0] || null : null;
@@ -384,7 +416,84 @@ const scheduleEngineUpdateChecks = () => {
   setInterval(runIfDue, 60 * 60 * 1000);
 };
 
-const spawnGalleryDl = (args: string[]) => spawn(getGalleryDlPath() || 'gallery-dl', [
+// Both engines rewrite the cookie file they are given when they exit, so
+// parallel downloads would overwrite each other or read a half-written file.
+// Each process gets its own copy; a successful one is swapped back in, because
+// sites renew session cookies along the way.
+let siteCookiesRevision = 0;
+
+const withPrivateCookies = (args: string[]): { args: string[]; release: (ok: boolean) => void } => {
+  const source = getSiteCookiesFile();
+  const position = args.indexOf(source);
+  if (position < 1 || !['--cookies', '-C'].includes(args[position - 1])) return { args, release: () => undefined };
+
+  // Beside the original, so the swap is a rename within one folder.
+  const copy = `${source}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.copyFileSync(source, copy);
+    if (process.platform !== 'win32') fs.chmodSync(copy, 0o600);
+  } catch {
+    fs.rmSync(copy, { force: true });
+    return { args: [...args.slice(0, position - 1), ...args.slice(position + 1)], release: () => undefined };
+  }
+
+  const revision = siteCookiesRevision;
+  const privateArgs = [...args];
+  privateArgs[position] = copy;
+  return {
+    args: privateArgs,
+    release: (ok) => {
+      try {
+        // Skip it when cookies were imported or removed in the meantime.
+        if (ok && revision === siteCookiesRevision && fs.statSync(copy).size > 0) fs.renameSync(copy, source);
+      } catch {
+        // The original stays in place.
+      }
+      fs.rm(copy, { force: true }, () => undefined);
+    },
+  };
+};
+
+// Copies left behind when the app was closed or crashed during a download.
+const removeStaleCookieCopies = () => {
+  try {
+    const prefix = `${path.basename(getSiteCookiesFile())}.`;
+    for (const name of fs.readdirSync(app.getPath('userData'))) {
+      if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
+      const copy = path.join(app.getPath('userData'), name);
+      // A recent one may belong to another running window of the app.
+      if (Date.now() - fs.statSync(copy).mtimeMs > 24 * 60 * 60 * 1000) fs.rmSync(copy, { force: true });
+    }
+  } catch {
+    // Nothing to remove.
+  }
+};
+
+const superviseEngine = (proc: ChildProcessWithoutNullStreams, release: (ok: boolean) => void) => {
+  // Decode as a stream, so characters split across chunks stay intact.
+  proc.stdout.setEncoding('utf8');
+  proc.stderr.setEncoding('utf8');
+  proc.once('error', () => {
+    // The engine was removed or replaced (antivirus, cleanup): look it up again.
+    resolvedEngines.clear();
+    warmedEngineVersions.clear();
+    release(false);
+  });
+  proc.once('close', (code) => release(code === 0));
+  return proc;
+};
+
+const spawnYtDlp = (executable: string, args: string[]) => {
+  const cookies = withPrivateCookies(args);
+  return superviseEngine(spawnYtDlpProcess(executable, cookies.args), cookies.release);
+};
+
+const spawnGalleryDl = (rawArgs: string[]) => {
+  const cookies = withPrivateCookies(rawArgs);
+  return superviseEngine(spawnGalleryDlProcess(cookies.args), cookies.release);
+};
+
+const spawnGalleryDlProcess = (args: string[]) => spawn(getGalleryDlPath() || 'gallery-dl', [
   '--config-ignore',
   '--no-input',
   '--http-timeout', '30',
@@ -416,6 +525,7 @@ const exportSiteCookies = async (): Promise<number> => {
     ].join('\t'));
   }
   const filePath = getSiteCookiesFile();
+  siteCookiesRevision += 1;
   if (cookies.length === 0) {
     await fsPromises.rm(filePath, { force: true });
   } else {
@@ -613,10 +723,14 @@ const sniffPageMedia = async (pageUrl: string): Promise<SniffedMedia | undefined
   }
 };
 
-let ffmpegAvailable: boolean | null = null;
+let ffmpegAvailable = false;
+let ffmpegCheckedAt = 0;
 
 const isFfmpegAvailable = (): boolean => {
-  if (ffmpegAvailable !== null) return ffmpegAvailable;
+  // Only a found ffmpeg is remembered, so installing it is noticed.
+  if (ffmpegAvailable) return true;
+  if (Date.now() - ffmpegCheckedAt < 10_000) return false;
+  ffmpegCheckedAt = Date.now();
 
   try {
     const probe = spawnSync('ffmpeg', ['-version'], {
@@ -818,13 +932,6 @@ const decodeHtmlEntities = (value: string): string => {
     .replace(/&#039;/g, "'")
     .replace(/&#x27;/g, "'")
     .replace(/&#x2F;/g, '/');
-};
-
-const sanitizeFileComponent = (value: string): string => {
-  return value
-    .replace(/[<>:"/\\|?*]/g, '_')
-    .replace(/[\x00-\x1f]/g, '')
-    .trim();
 };
 
 const isGenericStreamTitle = (value?: string): boolean => {
@@ -1277,6 +1384,25 @@ const shouldUseGenericHtmlFallback = (targetUrl: string): boolean => {
       'tiktok.com',
       'vm.tiktok.com',
       'm.tiktok.com',
+      // Dedicated extractors; scanning the page only costs time and can pick a
+      // trailer or an advert instead of the requested video.
+      'vimeo.com',
+      'dailymotion.com',
+      'dai.ly',
+      'instagram.com',
+      'facebook.com',
+      'fb.watch',
+      'threads.net',
+      'threads.com',
+      'soundcloud.com',
+      'bandcamp.com',
+      'twitch.tv',
+      'bilibili.com',
+      'nicovideo.jp',
+      'reddit.com',
+      'redd.it',
+      'bsky.app',
+      'pinterest.com',
     ];
 
     return !extractorPreferredHosts.some((domain) => host === domain || host.endsWith(`.${domain}`));
@@ -1348,13 +1474,13 @@ const fetchPageHtml = async (targetUrl: string): Promise<string> => {
 
 // Fetch page HTML using yt-dlp --dump-pages with browser cookies.
 // Used as a generic fallback when plain HTTP fetch misses gated content.
-const fetchPageHtmlWithCookies = async (targetUrl: string, cookiesBrowser: string): Promise<string> => {
+const fetchPageHtmlWithCookies = async (targetUrl: string, cookiesBrowser?: string): Promise<string> => {
   return new Promise((resolve) => {
     const args = [
       '--dump-pages',
       '--no-download',
       '--no-warnings',
-      '--cookies-from-browser', cookiesBrowser,
+      ...cookieArgsFor('yt-dlp', targetUrl, cookiesBrowser),
       targetUrl,
     ];
     const proc = spawnYtDlp(getYtDlpPath(), args);
@@ -1587,8 +1713,8 @@ const extractDirectMediaFromHtml = async (pageUrl: string, cookiesBrowser?: stri
 
     // Second attempt: if cookies are available and first fetch yielded nothing
     // (likely an age-gated page), retry with cookie-aware fetch via yt-dlp.
-    if (cookiesBrowser) {
-      console.log('[extractDirectMedia] No media found without cookies, retrying with browser cookies...');
+    if (cookiesBrowser || hasSiteLogin(pageUrl)) {
+      console.log('[extractDirectMedia] No media found without cookies, retrying with cookies...');
       const cookieHtml = await fetchPageHtmlWithCookies(pageUrl, cookiesBrowser);
       if (cookieHtml && cookieHtml.length > (html?.length || 0)) {
         const cookieResult = runExtraction(cookieHtml);
@@ -1697,9 +1823,7 @@ const probeDirectMediaUrl = async (mediaUrl: string, referer: string, cookiesBro
       mediaUrl,
     ];
 
-    if (cookiesBrowser) {
-      args.splice(args.length - 1, 0, '--cookies-from-browser', cookiesBrowser);
-    }
+    args.splice(args.length - 1, 0, ...cookieArgsFor('yt-dlp', referer, cookiesBrowser));
 
     const probe = spawnYtDlp(getYtDlpPath(), args);
     let settled = false;
@@ -1718,7 +1842,7 @@ const probeDirectMediaUrl = async (mediaUrl: string, referer: string, cookiesBro
         // Ignore probe kill errors.
       }
       done(false);
-    }, 8000);
+    }, 20000);
 
     probe.on('close', (code) => done(code === 0));
     probe.on('error', () => done(false));
@@ -1810,9 +1934,7 @@ const runYtDlpInfoProbe = async (targetUrl: string, referer?: string, cookiesBro
     if (referer) {
       args.push('--referer', referer);
     }
-    if (cookiesBrowser) {
-      args.push('--cookies-from-browser', cookiesBrowser);
-    }
+    args.push(...cookieArgsFor('yt-dlp', referer || targetUrl, cookiesBrowser));
     args.push(targetUrl);
 
     const subprocess = spawnYtDlp(getYtDlpPath(), args);
@@ -1833,7 +1955,7 @@ const runYtDlpInfoProbe = async (targetUrl: string, referer?: string, cookiesBro
         // Ignore kill failures on timeout.
       }
       done({ ok: false, ladderCount: 0, unknownHeightFormatIds: [] });
-    }, 12000);
+    }, 30000);
 
     subprocess.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString();
@@ -2037,13 +2159,44 @@ const cleanStagedArtifacts = async (downloadId: string, stagingDir: string) => {
 };
 
 const moveFileWithFallback = async (sourcePath: string, destinationPath: string) => {
+  // Virus scanners and indexers briefly lock new files on Windows.
+  const withLockRetry = async (action: () => Promise<void>) => {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await action();
+        return;
+      } catch (error: any) {
+        if (attempt >= 5 || !['EBUSY', 'EPERM', 'EACCES'].includes(error?.code)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+      }
+    }
+  };
+
   try {
-    await fsPromises.rename(sourcePath, destinationPath);
+    await withLockRetry(() => fsPromises.rename(sourcePath, destinationPath));
   } catch (error: any) {
     if (error?.code !== 'EXDEV') throw error;
-    await fsPromises.copyFile(sourcePath, destinationPath);
-    await fsPromises.unlink(sourcePath);
+    try {
+      await withLockRetry(() => fsPromises.copyFile(sourcePath, destinationPath));
+    } catch (copyError) {
+      // No half-copied file in the user's folder; the staged one is still complete.
+      await fsPromises.rm(destinationPath, { force: true }).catch(() => undefined);
+      throw copyError;
+    }
+    await withLockRetry(() => fsPromises.unlink(sourcePath)).catch(() => undefined);
   }
+};
+
+// One at a time, so two downloads with the same title cannot pick the same free name.
+let moveQueue: Promise<unknown> = Promise.resolve();
+const moveToFreeName = (sourcePath: string, baseDir: string, fileName: string): Promise<string> => {
+  const move = moveQueue.then(async () => {
+    const destinationPath = await uniqueDestinationPath(baseDir, fileName);
+    await moveFileWithFallback(sourcePath, destinationPath);
+    return destinationPath;
+  });
+  moveQueue = move.catch(() => undefined);
+  return move;
 };
 
 const uniqueDestinationPath = async (baseDir: string, fileName: string) => {
@@ -2111,6 +2264,7 @@ const finalizeStagedDownload = async (
   options?: { includeImages?: boolean }
 ): Promise<FinalizedFile> => {
   await ensureDirectory(stagingDir);
+  await ensureDirectory(downloadsDir);
   const prefix = `${downloadId}_`;
   const names = await fsPromises.readdir(stagingDir);
 
@@ -2139,9 +2293,8 @@ const finalizeStagedDownload = async (
   const moved = await Promise.all(completed.map(async (name) => {
     const sourcePath = path.join(stagingDir, name);
     const outputName = name.substring(prefix.length) || name;
-    const destinationPath = await uniqueDestinationPath(downloadsDir, outputName);
     const { size } = await fsPromises.stat(sourcePath);
-    await moveFileWithFallback(sourcePath, destinationPath);
+    const destinationPath = await moveToFreeName(sourcePath, downloadsDir, outputName);
     return { destinationPath, size };
   }));
 
@@ -2387,6 +2540,7 @@ ipcMain.handle('get-video-info', async (_event, url: string, cookiesBrowser?: st
           '--no-playlist',
           '--dump-single-json',
           '--no-warnings',
+          '--socket-timeout', '20',
           ...(impersonate ? ['--impersonate', 'chrome'] : ['--user-agent', getBrowserUserAgent()]),
         ];
         if (resolveSizes) {
@@ -2416,7 +2570,18 @@ ipcMain.handle('get-video-info', async (_event, url: string, cookiesBrowser?: st
           errorOutput += data.toString();
         });
 
+        // A stuck site must not leave the preview loading forever.
+        const timer = setTimeout(() => {
+          errorOutput += '\nERROR: Timed out while reading this link';
+          terminateProcessTree(ytdlp);
+        }, 120000);
+        ytdlp.on('error', (error) => {
+          clearTimeout(timer);
+          resolveInner({ success: false, error: error.message });
+        });
+
         ytdlp.on('close', (code) => {
+          clearTimeout(timer);
           if (code === 0 && output) {
             try {
               resolveInner({ success: true, data: JSON.parse(output) });
@@ -3820,26 +3985,6 @@ interface DownloadOptions {
   fileNameTemplate?: string;
 }
 
-// ==================== FILE NAME TEMPLATE ====================
-const applyFileNameTemplate = (
-  template: string | undefined,
-  vars: { title?: string; quality?: string; date?: string; uploader?: string }
-): string => {
-  if (!template || template === '{title}') {
-    // Default behavior: just use the title (or yt-dlp's %(title)s placeholder)
-    return vars.title || '%(title)s';
-  }
-
-  let result = template;
-  result = result.replace(/\{title\}/g, vars.title || '%(title)s');
-  result = result.replace(/\{quality\}/g, vars.quality || 'best');
-  result = result.replace(/\{date\}/g, vars.date || new Date().toISOString().slice(0, 10));
-  result = result.replace(/\{uploader\}/g, vars.uploader || '%(uploader)s');
-
-  // Sanitize the final result to remove any characters that are unsafe for filenames
-  return sanitizeFileComponent(result) || vars.title || '%(title)s';
-};
-
 // ==================== NOTIFICATION SYSTEM ====================
 let notificationsEnabled = true;
 
@@ -4095,7 +4240,17 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
   const downloadId = opts.id && /^[a-zA-Z0-9_-]{1,64}$/.test(opts.id)
     ? opts.id
     : Math.random().toString(36).slice(2, 11);
-  const downloadsPath = await resolveDownloadOutputDir(opts.outputDir);
+  // Flags left by an earlier run of this item must not stop the new one.
+  intentionallyPausedIds.delete(downloadId);
+  intentionallyCanceledIds.delete(downloadId);
+
+  let downloadsPath: string;
+  try {
+    downloadsPath = await resolveDownloadOutputDir(opts.outputDir);
+    await ensureDirectory(downloadsPath);
+  } catch {
+    return { id: downloadId, status: 'error', error: 'The download folder is not available. Choose another folder in Settings and retry.' };
+  }
 
   if (opts.format === 'gallery') {
     return runGalleryDownload(opts, downloadId, downloadsPath);
@@ -4217,9 +4372,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
           timestampRequest.cleanUrl,
         ];
 
-        if (opts.cookiesFromBrowser) {
-          resolveStreamArgs.splice(resolveStreamArgs.length - 1, 0, '--cookies-from-browser', opts.cookiesFromBrowser);
-        }
+        resolveStreamArgs.splice(resolveStreamArgs.length - 1, 0, ...cookieArgsFor('yt-dlp', timestampRequest.cleanUrl, opts.cookiesFromBrowser));
 
         const resolveUrlProc = spawnYtDlp(getYtDlpPath(), resolveStreamArgs);
         activeDownloads.set(downloadId, {
@@ -4396,7 +4549,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
           const extMatch = preferredImageUrl.match(/\.([a-zA-Z0-9]+)(\?|$)/);
           const ext = extMatch ? extMatch[1] : 'jpg';
           const safeTitle = sanitizeFileComponent(opts.titleOverride || direct.title || `photo_${Date.now()}`);
-          const outputPath = path.join(downloadsPath, `${safeTitle}.${ext}`);
+          const outputPath = await uniqueDestinationPath(downloadsPath, `${safeTitle}.${ext}`);
 
           activeDownloads.set(downloadId, {
             process: { kill: () => { } },
@@ -4434,9 +4587,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
         photoSourceUrl
       ];
 
-      if (opts.cookiesFromBrowser) {
-        photoArgs.splice(2, 0, '--cookies-from-browser', opts.cookiesFromBrowser);
-      }
+      photoArgs.splice(2, 0, ...cookieArgsFor('yt-dlp', photoSourceUrl, opts.cookiesFromBrowser));
 
       const ytdlp = spawnYtDlp(getYtDlpPath(), photoArgs);
 
@@ -4460,7 +4611,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
               const ext = extMatch ? extMatch[1] : 'jpg';
 
               const safeTitle = sanitizeFileComponent(opts.titleOverride || info.title || `photo_${Date.now()}`);
-              const outputPath = path.join(downloadsPath, `${safeTitle}.${ext}`);
+              const outputPath = await uniqueDestinationPath(downloadsPath, `${safeTitle}.${ext}`);
 
               // Track as active
               activeDownloads.set(downloadId, {
@@ -4489,8 +4640,8 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
                 const stagingDir = getStagingDir();
                 await ensureDirectory(stagingDir);
                 const photoOutputTemplate = opts.titleOverride
-                  ? `${downloadId}_${sanitizeFileComponent(opts.titleOverride)}.%(ext)s`
-                  : `${downloadId}_%(title)s.%(ext)s`;
+                  ? `${downloadId}_${buildOutputName(undefined, { title: opts.titleOverride })}.%(ext)s`
+                  : `${downloadId}_${buildOutputName(undefined, {})}.%(ext)s`;
                 const photoOutputPath = path.join(stagingDir, photoOutputTemplate);
 
                 const fallbackArgs: string[] = [
@@ -4505,9 +4656,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
                   '--referer', opts.referer || photoSourceUrl,
                 ];
 
-                if (opts.cookiesFromBrowser) {
-                  fallbackArgs.push('--cookies-from-browser', opts.cookiesFromBrowser);
-                }
+                fallbackArgs.push(...cookieArgsFor('yt-dlp', photoSourceUrl, opts.cookiesFromBrowser));
 
                 const fallbackProc = spawnYtDlp(getYtDlpPath(), fallbackArgs);
                 win?.webContents.send('download-progress', {
@@ -4577,11 +4726,9 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
   const stagingDir = getStagingDir();
   await ensureDirectory(stagingDir);
   const preferredTitle = sanitizeFileComponent(opts.titleOverride || '');
-  const templatedName = applyFileNameTemplate(opts.fileNameTemplate, {
+  const templatedName = buildOutputName(opts.fileNameTemplate, {
     title: preferredTitle || undefined,
     quality: opts.quality || 'best',
-    date: new Date().toISOString().slice(0, 10),
-    uploader: opts.titleOverride ? undefined : undefined,
   });
   const outputTemplate = `${downloadId}_${templatedName}.%(ext)s`;
   const outputPath = path.join(stagingDir, outputTemplate);
@@ -4602,16 +4749,17 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
   // We compare extractor and direct candidates, then choose the highest-confidence quality path.
   const requestedQuality = parseRequestedQuality(opts.quality);
   let extractorProbe: MediaProbeResult = { ok: false, ladderCount: 0, unknownHeightFormatIds: [] };
-  if (!opts.referer
+  if ((!opts.referer || opts.referer === opts.url)
     && /^https?:\/\//i.test(targetUrl)
     && !/\.(mp4|m3u8|webm)(\?|$)/i.test(targetUrl)
     && shouldUseGenericHtmlFallback(targetUrl)
     && (opts.format === 'video' || opts.format === 'audio')) {
-    const direct = await extractDirectMediaFromHtml(targetUrl, opts.cookiesFromBrowser);
+    const [direct, probed] = await Promise.all([
+      extractDirectMediaFromHtml(targetUrl, opts.cookiesFromBrowser),
+      runYtDlpInfoProbe(targetUrl, undefined, opts.cookiesFromBrowser),
+    ]);
+    extractorProbe = probed;
     const selectedDirect = chooseDirectFallbackSource(direct, requestedQuality);
-    if (opts.format === 'video' || opts.format === 'audio') {
-      extractorProbe = await runYtDlpInfoProbe(targetUrl, undefined, opts.cookiesFromBrowser);
-    }
 
     if (selectedDirect.mediaUrl) {
       const normalizedDirectUrl = normalizeDirectMediaUrl(selectedDirect.mediaUrl);
@@ -4764,7 +4912,6 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
     '--continue',
     '--newline',
     ...getProgressTemplateArgs(),
-    '--user-agent', getBrowserUserAgent(),
     '--referer', opts.referer || opts.url, // Pass original page URL as referer when downloading extracted media
   ];
 
@@ -4797,11 +4944,14 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
     args.push(...getVideoFormatSortArgs());
   }
 
+  // Optional extras are kept apart, so a retry can go without them.
+  const extraArgs: string[] = [];
+
   // Enhanced options: Subtitles
   if (opts.embedSubtitles) {
     if (ffmpegReady) {
-      args.push('--embed-subs');
-      args.push('--sub-langs', opts.subtitleLanguages?.join(',') || 'en,tr');
+      extraArgs.push('--embed-subs');
+      extraArgs.push('--sub-langs', opts.subtitleLanguages?.join(',') || 'en,tr');
     } else {
       console.warn('[Subtitles] ffmpeg not found, skipping subtitle embedding');
     }
@@ -4810,7 +4960,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
   // Enhanced options: Metadata
   if (opts.embedMetadata) {
     if (ffmpegReady) {
-      args.push('--embed-metadata');
+      extraArgs.push('--embed-metadata');
     } else {
       console.warn('[Metadata] ffmpeg not found, skipping metadata embedding');
     }
@@ -4818,10 +4968,10 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
 
   // Preserve the webpage thumbnail in local files when the container/toolchain supports it.
   if (opts.preserveThumbnail !== false) {
-    args.push('--write-thumbnail');
+    extraArgs.push('--write-thumbnail');
     if (ffmpegReady) {
-      args.push('--convert-thumbnails', 'jpg');
-      args.push('--embed-thumbnail');
+      extraArgs.push('--convert-thumbnails', 'jpg');
+      extraArgs.push('--embed-thumbnail');
     } else {
       console.warn('[Thumbnail] ffmpeg not found, original thumbnail will be saved as a sidecar image');
     }
@@ -4842,10 +4992,9 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
     }
   }
 
-  // Enhanced options: Browser cookies for authentication
-  if (opts.cookiesFromBrowser) {
-    args.push('--cookies-from-browser', opts.cookiesFromBrowser);
-  }
+  // The same cookies the preview used: imported ones for this site, otherwise
+  // the browser from Settings. Keyed on the page, not on a CDN link.
+  args.push(...cookieArgsFor('yt-dlp', opts.url, opts.cookiesFromBrowser));
 
   // Parallel fragment fetching with yt-dlp's native downloader. This only affects
   // HLS/DASH streams; plain HTTP downloads ignore it. Fragmented streams are slow
@@ -4871,13 +5020,14 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
 
   args.push(...getNetworkRetryArgs());
 
-  const buildArgsForUrl = (url: string) => {
-    const attemptArgs = [...args];
-    attemptArgs[0] = url;
-    return attemptArgs;
-  };
+  // An impersonated browser brings its own user agent.
+  const buildAttemptArgs = (url: string, extras: boolean, impersonate: boolean) => [
+    url,
+    ...args.slice(1),
+    ...(extras ? extraArgs : []),
+    ...(impersonate ? ['--impersonate', 'chrome'] : ['--user-agent', getBrowserUserAgent()]),
+  ];
 
-  const MAX_AUTO_RETRIES = 2;
   const MAX_DIRECT_RETRIES = 1;
   let currentTargetUrl = targetUrl;
 
@@ -4935,7 +5085,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
           win?.webContents.send('download-complete', { id: downloadId, ...file });
           showDownloadNotification('Download Complete', `${opts.titleOverride || 'Your download'} has finished.`);
         } catch (moveError: any) {
-          await cleanStagedArtifacts(downloadId, stagingDir);
+          // The finished file stays in staging, so Retry only has to move it.
           win?.webContents.send('download-error', {
             id: downloadId,
             error: moveError?.message || 'Direct download finished but failed to finalize output file',
@@ -4974,8 +5124,8 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
     })();
   };
 
-  const launchAttempt = (attempt: number) => {
-    const attemptArgs = buildArgsForUrl(currentTargetUrl);
+  const launchAttempt = (attempt: number, extras = extraArgs.length > 0, impersonate = false) => {
+    const attemptArgs = buildAttemptArgs(currentTargetUrl, extras, impersonate);
     console.log('[start-download] Spawning yt-dlp with args:', attemptArgs.join(' '));
 
     let lastProgress = activeDownloads.get(downloadId)?.progress || 0;
@@ -5015,7 +5165,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
       }
 
       // yt-dlp format: [download] 45.2% of ... at 1.23MiB/s ETA 00:05
-      const ytPercent = percent === undefined ? text.match(/(\d+\.?\d*)%/) : null;
+      const ytPercent = percent === undefined ? text.match(/^\[download\]\s+(\d+\.?\d*)%/) : null;
       if (ytPercent?.[1]) {
         percent = parseFloat(ytPercent[1]);
       }
@@ -5130,7 +5280,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
             win?.webContents.send('download-complete', { id: downloadId, ...file });
             showDownloadNotification('Download Complete', `${opts.titleOverride || 'Your download'} has finished.`);
           } catch (moveError: any) {
-            await cleanStagedArtifacts(downloadId, stagingDir);
+          // The finished file stays in staging, so Retry only has to move it.
             win?.webContents.send('download-error', {
               id: downloadId,
               error: moveError?.message || 'Download finished but failed to finalize output file'
@@ -5166,7 +5316,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
               win?.webContents.send('download-complete', { id: downloadId, ...file });
               showDownloadNotification('Download Complete', `${opts.titleOverride || 'Your download'} has finished.`);
             } catch (moveError: any) {
-              await cleanStagedArtifacts(downloadId, stagingDir);
+          // The finished file stays in staging, so Retry only has to move it.
               win?.webContents.send('download-error', {
                 id: downloadId,
                 error: moveError?.message || 'Direct download finished but failed to finalize output file'
@@ -5183,28 +5333,26 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
           return;
         }
 
-        const classification = classifyDownloadFailure(stderrCombined, code);
-        const canFallbackToExtractor = currentTargetUrl !== opts.url && /^https?:\/\//i.test(opts.url);
-        const shouldRetryTransient = classification.transient && attempt < MAX_AUTO_RETRIES;
-        const shouldFallbackRetry = canFallbackToExtractor
-          && (classification.transient || classification.authRelated || classification.geoBlocked)
-          && attempt < MAX_AUTO_RETRIES;
+        const classification = classifyDownloadFailure(stderrCombined, code, { ffmpegAvailable: ffmpegReady });
+        const retry = planRetry(stderrCombined, classification, {
+          attempt,
+          extras,
+          impersonate,
+          usingDirectUrl: currentTargetUrl !== opts.url,
+        });
 
-        if (shouldRetryTransient || shouldFallbackRetry) {
+        if (retry) {
           const nextAttempt = attempt + 1;
-          const retryDelayMs = 2000 * nextAttempt;
-
-          if (shouldFallbackRetry) {
-            // Direct URLs can expire on VPN/location/IP changes. Revert to source page extraction flow.
-            currentTargetUrl = opts.url;
-          }
+          const retryDelayMs = retry.delayMs;
+          // Direct URLs expire and are tied to the network; read the page again.
+          if (retry.useOriginalUrl) currentTargetUrl = opts.url;
+          if (retry.discardPartial) await cleanStagedArtifacts(downloadId, stagingDir);
 
           console.warn('[download-retry] Retrying failed download', {
             id: downloadId,
             attempt: nextAttempt,
             reason: classification.message,
-            retryDelayMs,
-            usingExtractorUrl: currentTargetUrl === opts.url,
+            ...retry,
           });
 
           win?.webContents.send('download-progress', {
@@ -5222,7 +5370,7 @@ ipcMain.handle('start-download', async (_event, options: DownloadOptions | strin
               }
 
               try {
-                launchAttempt(nextAttempt);
+                launchAttempt(nextAttempt, retry.extras, retry.impersonate);
               } catch (retryError: any) {
                 win?.webContents.send('download-error', {
                   id: downloadId,
@@ -5502,6 +5650,8 @@ app.on('activate', () => {
 app.whenReady().then(async () => {
   await ensureDownloadLocationLoaded();
   createWindow();
+  removeStaleCookieCopies();
+  warmUpEngines();
   setInterval(updateTaskbarProgress, 1000);
   scheduleEngineUpdateChecks();
 

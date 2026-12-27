@@ -4,6 +4,29 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-27
+
+### Fixed
+
+- Imported site cookies were used for the preview but not for the download, so videos that need an account showed their qualities and then failed.
+- Parallel downloads no longer overwrite each other's cookies, which could sign a site out or fail a download at random.
+- Links with very long titles failed on Windows, and "%" in a title could change the file name. Names are now shortened and kept as written.
+- A download refused with 403 now reads fresh links and tries again, and a rate limit (429) waits before the next attempt.
+- A problem with subtitles, thumbnail or metadata no longer fails the whole download; it is saved without them.
+- Partial files the server no longer accepts are discarded and the download starts over.
+- Retry and Resume no longer leave a finished item stuck on "downloading", report errors when the start fails, and respect the parallel download limit.
+- A finished file that is briefly locked by a virus scanner is moved once it is free, and is kept for Retry if the move fails.
+- Two downloads with the same title can no longer replace each other's file, and photos no longer overwrite an existing one.
+- Error messages name the real cause: bot check, rate limit, missing ffmpeg, full disk or unavailable folder. Warnings are no longer mistaken for it.
+- A site that never answers no longer leaves the preview loading forever.
+- On macOS, ffmpeg and gallery-dl installed with Homebrew are found when the app is opened from Finder.
+
+### Changed
+
+- Downloads from Vimeo, Instagram, SoundCloud, Facebook, Twitch and other sites with their own extractor start sooner, because their pages are no longer scanned for other videos first.
+- The engines are checked in the background at startup, so the first link does not freeze the window.
+- Updated the bundled yt-dlp to 2026.12.12 and gallery-dl to 1.32.23.
+
 ## [1.1.0] - 2026-10-31
 
 ### Added

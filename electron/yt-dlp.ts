@@ -20,6 +20,10 @@ export interface DownloadFailureClassification {
   transient: boolean
   geoBlocked: boolean
   authRelated: boolean
+  // HTTP 403: expired links or a refused client.
+  forbidden?: boolean
+  // HTTP 429: retry later, not at once.
+  rateLimited?: boolean
   message: string
 }
 
@@ -55,6 +59,8 @@ export const buildYtDlpArgs = (
   return [
     '--ignore-config',
     '--no-colors',
+    // Piped output otherwise uses the system code page and garbles names.
+    '--encoding', 'utf-8',
     ...runtime.args,
     ...args,
   ]
@@ -270,73 +276,181 @@ export const normalizeHttpUrl = (rawUrl: string): string => {
   return parsed.toString()
 }
 
+// Only the ERROR lines say why a download failed; warnings mention cookies,
+// logins and challenges even when those are not the problem.
+const errorLinesOf = (stderrText: string): string => {
+  const lines = (stderrText || '').split(/\r?\n/).map((line) => line.trim())
+  const errors = lines.filter((line) => /^error:/i.test(line))
+  return (errors.length > 0 ? errors : lines).join('\n')
+}
+
 export const classifyDownloadFailure = (
   stderrText: string,
   code: number | null,
+  { ffmpegAvailable = true }: { ffmpegAvailable?: boolean } = {},
 ): DownloadFailureClassification => {
-  const text = (stderrText || '').toLowerCase()
+  const text = errorLinesOf(stderrText)
+  const result = (
+    message: string,
+    flags: Partial<Omit<DownloadFailureClassification, 'message'>> = {},
+  ): DownloadFailureClassification => ({ transient: false, geoBlocked: false, authRelated: false, ...flags, message })
 
-  const geoBlocked = /(not available in your country|geo.?restricted|geo.?blocked|this video is unavailable in your country|http error 451)/i.test(text)
-  const authRelated = /(sign in|login|cookies|authentication|403 forbidden|http error 401|requested format is not available due to restrictions)/i.test(text)
-  const transient = /(timed out|timeout|temporar|connection reset|network is unreachable|name or service not known|proxy error|tls|ssl|429 too many requests|http error 5\d\d|unable to download webpage)/i.test(text)
+  if (/not a bot/i.test(text)) {
+    return result(
+      'The site wants to confirm this connection is not a bot. Import cookies from a signed-in browser in Settings → Account, turn off any VPN, or try again later.',
+      { authRelated: true },
+    )
+  }
+
+  if (/http error 429|too many requests|rate.?limit/i.test(text) && !/login required/i.test(text)) {
+    return result('The site is limiting requests from this connection. Wait a few minutes, then retry.', { rateLimited: true })
+  }
+
+  if (/http error (?:404|410)/i.test(text)) {
+    return result('This media was not found. It may have been removed, or the link is wrong.')
+  }
+
+  if (/no space left|errno 28|not enough space/i.test(text)) {
+    return result('There is not enough free disk space for this download.')
+  }
 
   if (/(no supported javascript runtime|external javascript runtime|ejs challenge|failed to solve|no video formats found)/i.test(text)) {
-    return {
-      transient: false,
-      geoBlocked: false,
-      authRelated,
-      message: 'YouTube did not expose playable formats. Update yt-dlp and ensure its Node 22+ JavaScript runtime is available, then retry.',
-    }
+    return result(/youtube/i.test(text)
+      ? 'YouTube did not expose playable formats. Update yt-dlp and ensure its Node 22+ JavaScript runtime is available, then retry.'
+      : 'No downloadable media was found at this link.')
   }
 
-  if (/(requested format is not available|requested format not available)/i.test(text)) {
-    return {
-      transient: false,
-      geoBlocked: false,
-      authRelated,
-      message: 'The selected quality is not available for this video. Choose another quality or Best and retry.',
-    }
+  if (/requested format (?:is )?not available/i.test(text)) {
+    return result(ffmpegAvailable
+      ? 'The selected quality is not available for this video. Choose another quality or Best and retry.'
+      : 'This video has separate video and audio streams, which need ffmpeg to be joined. Install ffmpeg (see System), restart the app and retry.')
   }
 
-  if (geoBlocked) {
-    return {
-      transient: false,
-      geoBlocked: true,
-      authRelated,
-      message: 'Download is geo-restricted for the current network location. Reconnect the same VPN/location used when starting the download, then resume.',
-    }
+  if (/(not available in your country|not made this video available in your country|geo.?restrict|geo.?block|unavailable in your country|http error 451)/i.test(text)) {
+    return result(
+      'Download is geo-restricted for the current network location. Reconnect the same VPN/location used when starting the download, then resume.',
+      { geoBlocked: true },
+    )
   }
 
-  if (authRelated) {
-    return {
-      transient,
-      geoBlocked: false,
-      authRelated: true,
-      message: 'Download requires valid session cookies or account access. Revalidate the selected browser cookies and retry.',
-    }
+  // Media links expire and some sites refuse plain clients, so a 403 is worth
+  // another attempt with freshly read links before asking for an account.
+  if (/http error 403|403:? forbidden/i.test(text)) {
+    return result('The site refused the download (403). Retry, or import cookies for this site in Settings → Account.', { forbidden: true })
   }
 
-  if (transient) {
-    return {
-      transient: true,
-      geoBlocked: false,
-      authRelated: false,
-      message: 'Temporary network problem detected. Automatic retries were used; resume to continue from partial data.',
-    }
+  if (/(sign in|log ?in\b|login|cookies|authentication|http error 401)/i.test(text)) {
+    return result(
+      'Download requires valid session cookies or account access. Import cookies for this site in Settings → Account and retry.',
+      { authRelated: true },
+    )
   }
 
-  const errorLine = stderrText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .reverse()
-    .find((line) => /^error:/i.test(line))
-
-  return {
-    transient: false,
-    geoBlocked: false,
-    authRelated: false,
-    message: errorLine?.replace(/^error:\s*/i, '').slice(0, 500) || `Download failed with code ${code}`,
+  if (/(timed out|timeout|temporar|connection (?:was )?(?:reset|aborted|refused)|forcibly closed|remote end closed|network is unreachable|name or service not known|getaddrinfo|failed to resolve|incompleteread|more expected|bytes read|proxy error|\btls\b|\bssl\b|http error 5\d\d|unable to download webpage)/i.test(text)) {
+    return result(
+      'Temporary network problem detected. Automatic retries were used; resume to continue from partial data.',
+      { transient: true },
+    )
   }
+
+  const errorLine = text.split('\n').reverse().find((line) => /^error:/i.test(line))
+  return result(errorLine?.replace(/^error:\s*/i, '').slice(0, 500) || `Download failed with code ${code}`)
+}
+
+export interface AttemptState {
+  attempt: number
+  // Subtitles, metadata and thumbnail embedding are requested.
+  extras: boolean
+  impersonate: boolean
+  // The current target is a media file found on the page, not the page itself.
+  usingDirectUrl: boolean
+}
+
+export interface RetryPlan {
+  delayMs: number
+  extras: boolean
+  impersonate: boolean
+  useOriginalUrl: boolean
+  discardPartial: boolean
+}
+
+export const MAX_AUTO_RETRIES = 2
+
+// What to change for the next automatic attempt, or null when retrying cannot help.
+export const planRetry = (
+  stderrText: string,
+  failure: DownloadFailureClassification,
+  state: AttemptState,
+): RetryPlan | null => {
+  if (state.attempt >= MAX_AUTO_RETRIES) return null
+  const text = errorLinesOf(stderrText)
+  const plan: RetryPlan = {
+    delayMs: 2000 * (state.attempt + 1),
+    extras: state.extras,
+    impersonate: state.impersonate,
+    useOriginalUrl: false,
+    discardPartial: false,
+  }
+
+  // An optional extra must not cost the video itself.
+  if (state.extras && /subtitle|thumbnail|metadata|embed/i.test(text)) {
+    return { ...plan, extras: false }
+  }
+  // The partial file no longer matches what the server offers.
+  if (/http error 416|range not satisfiable|conflicting range/i.test(text)) {
+    return { ...plan, discardPartial: true }
+  }
+  if (failure.forbidden) {
+    // First read the page again for fresh links, then use a browser's TLS profile.
+    return { ...plan, useOriginalUrl: true, impersonate: state.attempt > 0 }
+  }
+  if (failure.rateLimited) return { ...plan, delayMs: 20_000 * (state.attempt + 1), useOriginalUrl: true }
+  if (failure.transient) return { ...plan, useOriginalUrl: true }
+  if (state.usingDirectUrl) return { ...plan, useOriginalUrl: true }
+  return null
+}
+
+// ==================== FILE NAMES ====================
+// Windows paths stop at 260 characters and Linux names at 255 bytes. yt-dlp adds
+// suffixes such as ".f137.mp4.part-Frag12.part", so names stay well below both.
+export const limitFileName = (value: string, maxChars = 120, maxBytes = 180): string => {
+  let result = ''
+  let bytes = 0
+  for (const char of value) {
+    const size = Buffer.byteLength(char)
+    if (result.length + char.length > maxChars || bytes + size > maxBytes) break
+    result += char
+    bytes += size
+  }
+  // Windows drops trailing dots and spaces, which breaks finding the file again.
+  return result.replace(/[. ]+$/, '')
+}
+
+export const sanitizeFileComponent = (value: string): string => limitFileName(value
+  .replace(/[<>:"/\\|?*]/g, '_')
+  .replace(/[\x00-\x1f]/g, '')
+  .trim())
+
+// Builds the name part of yt-dlp's -o value. Literal text is escaped, because
+// "%" starts a field there ("50%(off)s" would be replaced).
+export const buildOutputName = (
+  template: string | undefined,
+  vars: { title?: string; quality?: string; date?: string },
+): string => {
+  const title = sanitizeFileComponent(vars.title || '')
+  const values: Record<string, string> = {
+    '{title}': title ? title.replace(/%/g, '%%') : '%(title).150B',
+    '{quality}': vars.quality || 'best',
+    '{date}': vars.date || new Date().toISOString().slice(0, 10),
+    '{uploader}': '%(uploader).50B',
+  }
+  const literal = (text: string) => text.replace(/[<>:"/\\|?*]/g, '_').replace(/%/g, '%%')
+  const name = limitFileName(template || '{title}', 80, 120)
+    .split(/(\{(?:title|quality|date|uploader)\})/)
+    .map((part) => values[part] ?? literal(part))
+    .join('')
+    .trim()
+  return name || values['{title}']
 }
 
 // Match yt-dlp's temporary suffixes only at the end of the name, so titles such
