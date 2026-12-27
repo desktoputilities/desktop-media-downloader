@@ -1,5 +1,5 @@
 const REPOSITORY = 'desktoputilities/desktop-media-downloader';
-const RELEASE_API = `https://api.github.com/repos/${REPOSITORY}/releases/latest`;
+const RELEASE_API = `https://api.github.com/repos/${REPOSITORY}/releases?per_page=10`;
 const RELEASES_URL = `https://github.com/${REPOSITORY}/releases`;
 const LANGUAGE_STORAGE_KEY = 'desktop-media-site-language';
 const THEME_STORAGE_KEY = 'desktop-media-site-theme';
@@ -45,6 +45,7 @@ const state = {
   language: 'en',
   strings: {},
   release: null,
+  releases: [],
   releaseLoading: true,
   releaseError: false,
 };
@@ -384,10 +385,10 @@ function renderRelease() {
   renderReleaseStatus();
   downloadCards.replaceChildren();
 
-  const assets = state.release?.assets || [];
   const detectedPlatform = detectPlatform();
   PLATFORM_DATA.forEach((platform) => {
-    const asset = assets.find(platform.match);
+    // Platforms are published separately; until one is ready, offer its previous installer.
+    const asset = state.releases.map((release) => (release.assets || []).find(platform.match)).find(Boolean);
     downloadCards.appendChild(createDownloadCard(platform, asset, detectedPlatform));
   });
 }
@@ -402,11 +403,13 @@ async function loadRelease() {
       cache: 'no-store',
     });
     if (!response.ok) throw new Error(`GitHub release API returned ${response.status}`);
-    state.release = await response.json();
+    state.releases = (await response.json()).filter((release) => !release.draft && !release.prerelease);
+    state.release = state.releases[0] || null;
     state.releaseError = false;
   } catch (error) {
     console.warn('[download-site] Could not load the latest release:', error);
     state.release = null;
+    state.releases = [];
     state.releaseError = true;
   } finally {
     state.releaseLoading = false;

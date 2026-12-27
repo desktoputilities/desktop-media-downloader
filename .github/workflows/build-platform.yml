@@ -1,0 +1,93 @@
+name: Build One Platform
+
+# Builds one platform and, for a version tag, publishes it straight away, so a
+# slow or failed platform does not hold back the others.
+on:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify release tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: node scripts/verify-release-tag.mjs
+
+      - name: Verify source
+        run: npm run check
+
+      - name: Build app and installers
+        run: npm run build:bundled
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: installers-${{ inputs.os }}
+          path: |
+            release/**/Desktop-Media-Downloader-Windows-*-Setup.exe
+            release/**/Desktop-Media-Downloader-Windows-*-Setup.exe.blockmap
+            release/**/Desktop-Media-Downloader-macOS-*.dmg
+            release/**/Desktop-Media-Downloader-macOS-*.dmg.blockmap
+            release/**/Desktop-Media-Downloader-Linux-*.AppImage
+            release/**/latest*.yml
+            release/**/builder-effective-config.yaml
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # Separate from the build, so dependency scripts never run with write access.
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: installers-${{ inputs.os }}
+          path: release-assets
+
+      - name: Publish to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # The first platform to finish creates the release; the others add to it.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
+              || { sleep 5; gh release view "$TAG" >/dev/null; }
+          fi
+          mapfile -t installers < <(find release-assets -type f -name 'Desktop-Media-Downloader-*')
+          mapfile -t feeds < <(find release-assets -type f -name 'latest*.yml')
+          test "${#installers[@]}" -gt 0
+          test "${#feeds[@]}" -gt 0
+          gh release upload "$TAG" "${installers[@]}" --clobber
+          # Last: installed apps offer the update once this file exists.
+          gh release upload "$TAG" "${feeds[@]}" --clobber

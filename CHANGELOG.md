@@ -23,6 +23,7 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Windows, Linux and macOS are published as soon as each is built, and the app offers an update only once the files for its platform are there.
 - Downloads from Vimeo, Instagram, SoundCloud, Facebook, Twitch and other sites with their own extractor start sooner, because their pages are no longer scanned for other videos first.
 - The engines are checked in the background at startup, so the first link does not freeze the window.
 - Updated the bundled yt-dlp to 2026.12.12 and gallery-dl to 1.32.23.

@@ -95,7 +95,7 @@ See [SYSTEM_REQUIREMENTS.md](SYSTEM_REQUIREMENTS.md) for platform-specific detai
 1. Set the release version in `package.json`.
 2. Run `npm run check` and `npm run build:bundled` locally.
 3. Push the matching tag, such as `v1.0.0`.
-4. GitHub Actions verifies the tag, tests the project, and creates installers and update files (`latest*.yml`) for all supported platforms.
+4. GitHub Actions verifies the tag, tests the project, and builds each platform. Each one is added to the release, with its update file (`latest*.yml`), as soon as its own build passes.
 5. The download page and the in-app updater read the latest assets from the GitHub release.
 
 To publish the download page, enable GitHub Pages from the `main` branch and `/docs` folder in repository settings.
